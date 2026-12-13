@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="$HOME/.local/state/rsync-gnome-sync"
+FIRST_RUN_MARKER="$STATE_DIR/first-run.done"
+mkdir -p "$STATE_DIR"
+
+BIN_DIR="$HOME/.local/bin"
+SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+SYNC_SCRIPT="$BIN_DIR/rsync-gnome-sync.sh"
+SERVICE_FILE="$SYSTEMD_USER_DIR/rsync-gnome-sync.service"
+TIMER_FILE="$SYSTEMD_USER_DIR/rsync-gnome-sync.timer"
+LOG_FILE="$HOME/.local/share/rsync-gnome-sync.log"
+
+BACKTITLE="Sincronização rsync + systemd (GNOME) - Debian 13"
+
+rodar_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        echo "Erro: 'sudo' não encontrado e você não é root. Rode como root ou instale o sudo." >&2
+        exit 1
+    fi
+}
+
+instalar_dependencias() {
+    local faltou=0
+    command -v dialog      >/dev/null 2>&1 || faltou=1
+    command -v rsync       >/dev/null 2>&1 || faltou=1
+    command -v notify-send >/dev/null 2>&1 || faltou=1
+
+    if [ -f "$FIRST_RUN_MARKER" ] && [ "$faltou" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "Primeira execução no Debian 13: instalando dialog, rsync e libnotify-bin..."
+    rodar_root apt-get update
+    rodar_root env DEBIAN_FRONTEND=noninteractive apt-get install -y dialog rsync libnotify-bin
+
+    date '+%Y-%m-%d %H:%M:%S' > "$FIRST_RUN_MARKER"
+}
+
+instalar_dependencias
+
+# Navegador interativo de diretórios usando --menu do dialog
+selecionar_diretorio() {
+    local titulo="$1"
+    local atual="$2"
+    local permitir_criar="${3:-0}"
+
+    [ -d "$atual" ] || atual="$HOME"
+    atual="$(cd "$atual" && pwd)"
+
+    while true; do
+        local opcoes=()
+        opcoes+=("[SELECIONAR]" ">>> Usar este diretório: $atual")
+        [ "$atual" != "/" ] && opcoes+=(".." "Subir para pasta anterior")
+        [ "$permitir_criar" -eq 1 ] && opcoes+=("[NOVA_PASTA]" "+ Criar nova pasta aqui")
+        opcoes+=("[DIGITAR]" "Digitar caminho manualmente")
+
+        while IFS= read -r dir; do
+            [ -n "$dir" ] && opcoes+=("$dir/" "Entrar na pasta")
+        done < <(find "$atual" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort)
+
+        set +e
+        local escolha
+        escolha=$(dialog --output-fd 1 \
+            --backtitle "$BACKTITLE" \
+            --title "$titulo" \
+            --menu "Pasta atual: $atual\nUse as setas para navegar e Enter para abrir/selecionar:" \
+            20 76 12 \
+            "${opcoes[@]}" </dev/tty)
+        local rc=$?
+        set -e
+        if [ "$rc" -eq 1 ] || [ "$rc" -eq 255 ]; then
+            return 1
+        fi
+
+        case "$escolha" in
+            "[SELECIONAR]")
+                printf '%s\n' "$atual"
+                return 0
+                ;;
+            "..")
+                atual="$(dirname "$atual")"
+                ;;
+            "[NOVA_PASTA]")
+                set +e
+                local nova
+                nova=$(dialog --output-fd 1 \
+                    --backtitle "$BACKTITLE" \
+                    --title "Nova Pasta" \
+                    --inputbox "Nome da nova pasta dentro de:\n$atual" 9 65 </dev/tty)
+                local rc_nova=$?
+                set -e
+                if [ "$rc_nova" -eq 0 ] && [ -n "$nova" ]; then
+                    mkdir -p "$atual/$nova"
+                    atual="$(cd "$atual/$nova" && pwd)"
+                fi
+                ;;
+            "[DIGITAR]")
+                set +e
+                local manual
+                manual=$(dialog --output-fd 1 \
+                    --backtitle "$BACKTITLE" \
+                    --title "$titulo (Manual)" \
+                    --inputbox "Digite o caminho completo:" 9 70 "$atual" </dev/tty)
+                local rc_man=$?
+                set -e
+                if [ "$rc_man" -eq 0 ] && [ -n "$manual" ]; then
+                    manual="${manual%/}"
+                    if [ -d "$manual" ]; then
+                        atual="$(cd "$manual" && pwd)"
+                    elif [ "$permitir_criar" -eq 1 ]; then
+                        mkdir -p "$manual"
+                        atual="$(cd "$manual" && pwd)"
+                    else
+                        dialog --backtitle "$BACKTITLE" --title "Aviso" \
+                            --msgbox "O diretório '$manual' não existe." 7 60 </dev/tty
+                    fi
+                fi
+                ;;
+            */)
+                local alvo="$atual/${escolha%/}"
+                if [ -d "$alvo" ] && [ -r "$alvo" ]; then
+                    atual="$(cd "$alvo" && pwd)"
+                else
+                    dialog --backtitle "$BACKTITLE" --title "Aviso" \
+                        --msgbox "Sem permissão para abrir '$alvo'." 7 60 </dev/tty
+                fi
+                ;;
+        esac
+    done
+}
+
+# Checklist para marcar quais subdiretórios da origem entrarão no backup
+selecionar_subdiretorios() {
+    local raiz="$1"
+    local subpastas=()
+
+    while IFS= read -r dir; do
+        [ -n "$dir" ] && subpastas+=("$dir")
+    done < <(find "$raiz" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' 2>/dev/null | LC_ALL=C sort)
+
+    if [ "${#subpastas[@]}" -eq 0 ]; then
+        dialog --backtitle "$BACKTITLE" --title "Aviso" \
+            --msgbox "Não há subpastas visíveis dentro de:\n$raiz\n\nO diretório inteiro (exceto ocultos) será sincronizado." 9 68 </dev/tty
+        printf '%s\n' "[TODOS]"
+        return 0
+    fi
+
+    local itens=()
+    itens+=("[TODOS]" "Sincronizar TUDO dentro de $raiz" "off")
+    for d in "${subpastas[@]}"; do
+        itens+=("$d" "Subpasta de $(basename "$raiz")" "off")
+    done
+
+    while true; do
+        set +e
+        local escolhidos
+        escolhidos=$(dialog --output-fd 1 \
+            --separate-output \
+            --backtitle "$BACKTITLE" \
+            --title "2/3 - Selecione as Pastas para Backup" \
+            --checklist "Origem: $raiz\nUse ESPAÇO para marcar/desmarcar e ENTER para confirmar:" \
+            20 76 12 \
+            "${itens[@]}" </dev/tty)
+        local rc=$?
+        set -e
+        if [ "$rc" -eq 1 ] || [ "$rc" -eq 255 ]; then
+            return 1
+        fi
+
+        if [ -z "$escolhidos" ]; then
+            dialog --backtitle "$BACKTITLE" --title "Nenhuma pasta marcada" \
+                --msgbox "Marque pelo menos uma pasta usando a barra de ESPAÇO." 7 60 </dev/tty
+            continue
+        fi
+
+        printf '%s\n' "$escolhidos"
+        return 0
+    done
+}
+
+configurar_backup() {
+    local ORIGEM
+    ORIGEM=$(selecionar_diretorio "1/3 - Selecione o Diretório Raiz de ORIGEM" "$HOME" 0) || return 0
+
+    local SUBDIRS_RAW
+    SUBDIRS_RAW=$(selecionar_subdiretorios "$ORIGEM") || return 0
+
+    local MODO_TODOS=0
+    local SUBDIRS_SELECIONADAS=()
+    while IFS= read -r item; do
+        [ -z "$item" ] && continue
+        if [ "$item" = "[TODOS]" ]; then
+            MODO_TODOS=1
+            break
+        fi
+        SUBDIRS_SELECIONADAS+=("$item")
+    done <<< "$SUBDIRS_RAW"
+
+    local DESTINO
+    DESTINO=$(selecionar_diretorio "3/3 - Selecione o Diretório de DESTINO" "$HOME" 1) || return 0
+
+    if [ "$ORIGEM" = "$DESTINO" ]; then
+        dialog --backtitle "$BACKTITLE" --title "Erro" \
+            --msgbox "Origem e destino não podem ser o mesmo diretório:\n$ORIGEM" 8 65 </dev/tty
+        return 0
+    fi
+
+    local RESUMO_PASTAS
+    if [ "$MODO_TODOS" -eq 1 ]; then
+        RESUMO_PASTAS="(Todas as pastas e arquivos visíveis da origem)"
+    else
+        RESUMO_PASTAS=$(printf ' - %s\n' "${SUBDIRS_SELECIONADAS[@]}")
+    fi
+
+    set +e
+    dialog --backtitle "$BACKTITLE" \
+        --title "Confirmar Configuração" \
+        --yesno "Gerar e ativar o timer (a cada 60s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nPastas incluídas no backup:\n$RESUMO_PASTAS" 18 74 </dev/tty
+    local rc=$?
+    set -e
+    [ "$rc" -ne 0 ] && return 0
+
+    mkdir -p "$BIN_DIR" "$SYSTEMD_USER_DIR"
+
+    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"SUBDIRS=("
+    if [ "$MODO_TODOS" -eq 0 ]; then
+        for d in "${SUBDIRS_SELECIONADAS[@]}"; do
+            SUBDIRS_DECLARATION+=$'\n'"    $(printf '%q' "$d")"
+        done
+    fi
+    SUBDIRS_DECLARATION+=$'\n'")"
+
+    cat > "$SYNC_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -u
+
+ORIGEM=$(printf '%q' "$ORIGEM")
+DESTINO=$(printf '%q' "$DESTINO")
+$SUBDIRS_DECLARATION
+LOG_FILE="\$HOME/.local/share/rsync-gnome-sync.log"
+
+mkdir -p "\$(dirname "\$LOG_FILE")"
+
+if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    UID_NUM=\$(id -u)
+    if [ -S "/run/user/\${UID_NUM}/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\${UID_NUM}/bus"
+    fi
+fi
+
+enviar_notificacao() {
+    local titulo="\$1"
+    local mensagem="\$2"
+    local urgencia="\${3:-normal}"
+    command -v notify-send >/dev/null 2>&1 && \
+        notify-send -a "rsync Sync" -u "\$urgencia" "\$titulo" "\$mensagem" || true
+}
+
+if [ ! -d "\$ORIGEM" ]; then
+    msg="Diretório de origem não encontrado: \$ORIGEM"
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERRO] \$msg" >> "\$LOG_FILE"
+    enviar_notificacao "Falha no rsync" "\$msg" "critical"
+    exit 1
+fi
+
+mkdir -p "\$DESTINO"
+
+FONTES=()
+if [ "\$MODO_TODOS" -eq 1 ]; then
+    FONTES+=("\$ORIGEM/")
+else
+    for sub in "\${SUBDIRS[@]}"; do
+        if [ -d "\$ORIGEM/\$sub" ]; then
+            FONTES+=("\$ORIGEM/\$sub")
+        else
+            echo "\$(date '+%Y-%m-%d %H:%M:%S') [AVISO] Subpasta ausente: \$ORIGEM/\$sub" >> "\$LOG_FILE"
+        fi
+    done
+fi
+
+if [ "\${#FONTES[@]}" -eq 0 ]; then
+    msg="Nenhuma pasta selecionada encontrada em \$ORIGEM"
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERRO] \$msg" >> "\$LOG_FILE"
+    enviar_notificacao "Falha no rsync" "\$msg" "critical"
+    exit 1
+fi
+
+OUTPUT=\$(rsync -av --exclude='.*' "\${FONTES[@]}" "\$DESTINO/" 2>&1)
+RC=\$?
+
+echo "=== \$(date '+%Y-%m-%d %H:%M:%S') (rc=\$RC) ===" >> "\$LOG_FILE"
+echo "\$OUTPUT" >> "\$LOG_FILE"
+
+if [ "\$RC" -eq 0 ]; then
+    ALTERADOS=\$(printf '%s\n' "\$OUTPUT" | grep -Ev '^(sending incremental file list|sent |total size is|\./$| *$)' | grep -v '/$' | wc -l)
+    if [ "\$ALTERADOS" -gt 0 ]; then
+        enviar_notificacao "Sincronização concluída" "\$ALTERADOS item(ns) sincronizado(s) para \$DESTINO." "normal"
+    fi
+else
+    ULTIMA_LINHA=\$(printf '%s\n' "\$OUTPUT" | tail -n 1)
+    enviar_notificacao "Erro no rsync (código \$RC)" "\${ULTIMA_LINHA:-Falha na sincronização}" "critical"
+    exit "\$RC"
+fi
+EOF
+
+    chmod +x "$SYNC_SCRIPT"
+
+    cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=Sincroniza diretórios selecionados com rsync (sem arquivos ocultos) e notifica no GNOME
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=$SYNC_SCRIPT
+EOF
+
+    cat > "$TIMER_FILE" <<EOF
+[Unit]
+Description=Executa rsync-gnome-sync.service a cada 60 segundos
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=rsync-gnome-sync.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now rsync-gnome-sync.timer
+
+    dialog --backtitle "$BACKTITLE" --title "Concluído" \
+        --msgbox "Backup configurado e timer ativado (a cada 60s)!\n\nScript: $SYNC_SCRIPT\nTimer:  rsync-gnome-sync.timer\nLog:    $LOG_FILE" 12 72 </dev/tty
+}
+
+ver_status() {
+    local estado_timer="Não instalado"
+    local estado_habilitado="-"
+    local info_config="Nenhuma configuração encontrada."
+    local ultimos_logs="Sem registros de log ainda."
+
+    if [ -f "$TIMER_FILE" ]; then
+        estado_timer=$(systemctl --user is-active rsync-gnome-sync.timer 2>/dev/null || true)
+        estado_habilitado=$(systemctl --user is-enabled rsync-gnome-sync.timer 2>/dev/null || true)
+    fi
+
+    if [ -f "$SYNC_SCRIPT" ]; then
+        info_config=$(grep -E '^(ORIGEM|DESTINO|MODO_TODOS)=' "$SYNC_SCRIPT" 2>/dev/null || true)
+    fi
+
+    if [ -f "$LOG_FILE" ]; then
+        ultimos_logs=$(tail -n 12 "$LOG_FILE" 2>/dev/null || true)
+    fi
+
+    dialog --backtitle "$BACKTITLE" --title "Status do Backup" \
+        --msgbox "Timer:      $estado_timer (boot: $estado_habilitado)\n\nConfiguração atual:\n$info_config\n\nÚltimas linhas do log:\n$ultimos_logs" 22 76 </dev/tty
+}
+
+executar_agora() {
+    if [ ! -f "$SERVICE_FILE" ]; then
+        dialog --backtitle "$BACKTITLE" --title "Aviso" \
+            --msgbox "Nenhum serviço configurado ainda. Use a opção 1 primeiro." 7 65 </dev/tty
+        return 0
+    fi
+
+    systemctl --user start rsync-gnome-sync.service
+    dialog --backtitle "$BACKTITLE" --title "Execução Disparada" \
+        --msgbox "Sincronização executada!\n\nSe houve arquivos novos ou alterados, uma notificação aparecerá no GNOME.\nDetalhes em: $LOG_FILE" 10 70 </dev/tty
+}
+
+alternar_timer() {
+    if [ ! -f "$TIMER_FILE" ]; then
+        dialog --backtitle "$BACKTITLE" --title "Aviso" \
+            --msgbox "O timer ainda não existe. Configure o backup na opção 1 primeiro." 7 68 </dev/tty
+        return 0
+    fi
+
+    if systemctl --user is-active --quiet rsync-gnome-sync.timer; then
+        systemctl --user disable --now rsync-gnome-sync.timer
+        dialog --backtitle "$BACKTITLE" --title "Timer Pausado" \
+            --msgbox "O agendamento automático de 60s foi PAUSADO e desabilitado do boot." 8 68 </dev/tty
+    else
+        systemctl --user enable --now rsync-gnome-sync.timer
+        dialog --backtitle "$BACKTITLE" --title "Timer Ativado" \
+            --msgbox "O agendamento automático de 60s foi REATIVADO." 8 60 </dev/tty
+    fi
+}
+
+remover_tudo() {
+    if [ ! -f "$TIMER_FILE" ] && [ ! -f "$SERVICE_FILE" ] && [ ! -f "$SYNC_SCRIPT" ]; then
+        dialog --backtitle "$BACKTITLE" --title "Aviso" \
+            --msgbox "Não há serviço, timer ou script instalado para remover." 7 62 </dev/tty
+        return 0
+    fi
+
+    set +e
+    dialog --backtitle "$BACKTITLE" --title "Confirmar Remoção" \
+        --yesno "Isso vai parar e remover:\n\n- rsync-gnome-sync.timer\n- rsync-gnome-sync.service\n- $SYNC_SCRIPT\n\nSeus arquivos já copiados no destino NÃO serão apagados.\nDeseja continuar?" 13 68 </dev/tty
+    local rc=$?
+    set -e
+    [ "$rc" -ne 0 ] && return 0
+
+    systemctl --user disable --now rsync-gnome-sync.timer 2>/dev/null || true
+    systemctl --user stop rsync-gnome-sync.service 2>/dev/null || true
+    rm -f "$TIMER_FILE" "$SERVICE_FILE" "$SYNC_SCRIPT"
+    systemctl --user daemon-reload
+    systemctl --user reset-failed 2>/dev/null || true
+
+    dialog --backtitle "$BACKTITLE" --title "Removido" \
+        --msgbox "Serviço, timer e script do rsync removidos com sucesso." 7 62 </dev/tty
+}
+
+# Menu principal em loop
+while true; do
+    STATUS_RESUMO="Não configurado"
+    if [ -f "$TIMER_FILE" ]; then
+        if systemctl --user is-active --quiet rsync-gnome-sync.timer; then
+            STATUS_RESUMO="ATIVO (a cada 60s)"
+        else
+            STATUS_RESUMO="PAUSADO"
+        fi
+    fi
+
+    set +e
+    ACAO=$(dialog --output-fd 1 \
+        --backtitle "$BACKTITLE" \
+        --title "Menu Principal - Backup rsync (GNOME)" \
+        --cancel-label "Sair" \
+        --menu "Estado atual do agendamento: $STATUS_RESUMO\nEscolha uma opção:" \
+        17 74 6 \
+        "1" "Criar ou reconfigurar backup (origem, pastas e destino)" \
+        "2" "Ver status atual e últimas linhas do log" \
+        "3" "Executar sincronização agora (teste imediato)" \
+        "4" "Pausar ou retomar o timer de 60 segundos" \
+        "5" "Remover serviço, timer e script" \
+        "0" "Sair" </dev/tty)
+    rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ] || [ "$ACAO" = "0" ]; then
+        clear
+        exit 0
+    fi
+
+    case "$ACAO" in
+        "1") configurar_backup ;;
+        "2") ver_status ;;
+        "3") executar_agora ;;
+        "4") alternar_timer ;;
+        "5") remover_tudo ;;
+    esac
+done
