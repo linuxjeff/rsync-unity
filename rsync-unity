@@ -163,7 +163,7 @@ selecionar_subdiretorios() {
         escolhidos=$(dialog --output-fd 1 \
             --separate-output \
             --backtitle "$BACKTITLE" \
-            --title "2/3 - Selecione as Pastas para Backup" \
+            --title "2/4 - Selecione as Pastas para Backup" \
             --checklist "Origem: $raiz\nUse ESPAÇO para marcar/desmarcar e ENTER para confirmar:" \
             20 76 12 \
             "${itens[@]}" </dev/tty)
@@ -186,7 +186,7 @@ selecionar_subdiretorios() {
 
 configurar_backup() {
     local ORIGEM
-    ORIGEM=$(selecionar_diretorio "1/3 - Selecione o Diretório Raiz de ORIGEM" "$HOME" 0) || return 0
+    ORIGEM=$(selecionar_diretorio "1/4 - Selecione o Diretório Raiz de ORIGEM" "$HOME" 0) || return 0
 
     local SUBDIRS_RAW
     SUBDIRS_RAW=$(selecionar_subdiretorios "$ORIGEM") || return 0
@@ -202,12 +202,38 @@ configurar_backup() {
         SUBDIRS_SELECIONADAS+=("$item")
     done <<< "$SUBDIRS_RAW"
 
+    local MIRROR
+    local modo
+    set +e
+    modo=$(dialog --output-fd 1 \
+        --backtitle "$BACKTITLE" \
+        --title "3/4 - Modo de Sincronização" \
+        --default-item "espelho" \
+        --menu "O que fazer com o conteúdo do DESTINO que NÃO estiver marcado?" \
+        15 78 2 \
+        "espelho" "Excluir tudo do destino e manter somente as pastas marcadas" \
+        "aditivo" "Manter arquivos antigos no destino (apenas adiciona/atualiza)" </dev/tty)
+    local rc_modo=$?
+    set -e
+    [ "$rc_modo" -ne 0 ] && return 0
+    if [ "$modo" = "espelho" ]; then
+        MIRROR=1
+    else
+        MIRROR=0
+    fi
+
     local DESTINO
-    DESTINO=$(selecionar_diretorio "3/3 - Selecione o Diretório de DESTINO" "$HOME" 1) || return 0
+    DESTINO=$(selecionar_diretorio "4/4 - Selecione o Diretório de DESTINO" "$HOME" 1) || return 0
 
     if [ "$ORIGEM" = "$DESTINO" ]; then
         dialog --backtitle "$BACKTITLE" --title "Erro" \
             --msgbox "Origem e destino não podem ser o mesmo diretório:\n$ORIGEM" 8 65 </dev/tty
+        return 0
+    fi
+
+    if [[ "$DESTINO/" == "$ORIGEM/"* || "$ORIGEM/" == "$DESTINO/"* ]]; then
+        dialog --backtitle "$BACKTITLE" --title "Erro" \
+            --msgbox "O destino não pode estar dentro da origem (nem o contrário):\n\nOrigem:  $ORIGEM\nDestino: $DESTINO\n\nEscolha pastas separadas." 11 72 </dev/tty
         return 0
     fi
 
@@ -218,17 +244,25 @@ configurar_backup() {
         RESUMO_PASTAS=$(printf ' - %s\n' "${SUBDIRS_SELECIONADAS[@]}")
     fi
 
+    local MODO_TXT AVISO_DEL=""
+    if [ "$MIRROR" -eq 1 ]; then
+        MODO_TXT="ESPELHO (apaga do destino o que não estiver marcado)"
+        AVISO_DEL=$'\n\nATENÇÃO: todo o conteúdo do destino que não estiver nas pastas\nmarcadas será APAGADO (inclusive arquivos ocultos do destino).'
+    else
+        MODO_TXT="ADITIVO (mantém no destino o que já existe)"
+    fi
+
     set +e
     dialog --backtitle "$BACKTITLE" \
         --title "Confirmar Configuração" \
-        --yesno "Gerar e ativar o timer (a cada 60s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nPastas incluídas no backup:\n$RESUMO_PASTAS" 18 74 </dev/tty
+        --yesno "Gerar e ativar o timer (a cada 60s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nModo:        $MODO_TXT\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nPastas incluídas no backup:\n$RESUMO_PASTAS$AVISO_DEL" 22 78 </dev/tty
     local rc=$?
     set -e
     [ "$rc" -ne 0 ] && return 0
 
     mkdir -p "$BIN_DIR" "$SYSTEMD_USER_DIR"
 
-    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"SUBDIRS=("
+    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"MIRROR=$MIRROR"$'\n'"SUBDIRS=("
     if [ "$MODO_TODOS" -eq 0 ]; then
         for d in "${SUBDIRS_SELECIONADAS[@]}"; do
             SUBDIRS_DECLARATION+=$'\n'"    $(printf '%q' "$d")"
@@ -291,7 +325,26 @@ if [ "\${#FONTES[@]}" -eq 0 ]; then
     exit 1
 fi
 
-OUTPUT=\$(rsync -av --exclude='.*' "\${FONTES[@]}" "\$DESTINO/" 2>&1)
+if [ "\$MIRROR" -eq 1 ]; then
+    # Espelho: o destino fica idêntico ao que foi marcado na origem.
+    ARGS=(-av --delete --delete-excluded --exclude='.*')
+    if [ "\$MODO_TODOS" -eq 1 ]; then
+        FONTES_RSYNC=("\$ORIGEM/")
+    else
+        for sub in "\${SUBDIRS[@]}"; do
+            if [ -d "\$ORIGEM/\$sub" ]; then
+                ARGS+=("--include=/\$sub/***")
+            fi
+        done
+        ARGS+=("--exclude=*")
+        FONTES_RSYNC=("\$ORIGEM/")
+    fi
+else
+    ARGS=(-av --exclude='.*')
+    FONTES_RSYNC=("\${FONTES[@]}")
+fi
+
+OUTPUT=\$(rsync "\${ARGS[@]}" "\${FONTES_RSYNC[@]}" "\$DESTINO/" 2>&1)
 RC=\$?
 
 echo "=== \$(date '+%Y-%m-%d %H:%M:%S') (rc=\$RC) ===" >> "\$LOG_FILE"
@@ -354,7 +407,20 @@ ver_status() {
     fi
 
     if [ -f "$SYNC_SCRIPT" ]; then
-        info_config=$(grep -E '^(ORIGEM|DESTINO|MODO_TODOS)=' "$SYNC_SCRIPT" 2>/dev/null || true)
+        local origem_cfg destino_cfg modo_cfg
+        origem_cfg=$(grep -m1 '^ORIGEM=' "$SYNC_SCRIPT" 2>/dev/null | cut -d= -f2- || true)
+        destino_cfg=$(grep -m1 '^DESTINO=' "$SYNC_SCRIPT" 2>/dev/null | cut -d= -f2- || true)
+        if grep -q '^MODO_TODOS=1' "$SYNC_SCRIPT" 2>/dev/null; then
+            modo_cfg="Todas as pastas visíveis"
+        else
+            modo_cfg="Somente pastas marcadas"
+        fi
+        if grep -q '^MIRROR=1' "$SYNC_SCRIPT" 2>/dev/null; then
+            modo_cfg="$modo_cfg | Espelho (apaga do destino o que não for marcado)"
+        else
+            modo_cfg="$modo_cfg | Aditivo (mantém arquivos antigos no destino)"
+        fi
+        info_config="Origem:  $origem_cfg"$'\n'"Destino: $destino_cfg"$'\n'"Modo:    $modo_cfg"
     fi
 
     if [ -f "$LOG_FILE" ]; then
@@ -362,7 +428,7 @@ ver_status() {
     fi
 
     dialog --backtitle "$BACKTITLE" --title "Status do Backup" \
-        --msgbox "Timer:      $estado_timer (boot: $estado_habilitado)\n\nConfiguração atual:\n$info_config\n\nÚltimas linhas do log:\n$ultimos_logs" 22 76 </dev/tty
+        --msgbox "Timer:      $estado_timer (boot: $estado_habilitado)\n\nConfiguração atual:\n$info_config\n\nÚltimas linhas do log:\n$ultimos_logs" 24 80 </dev/tty
 }
 
 executar_agora() {
