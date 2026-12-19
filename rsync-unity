@@ -46,6 +46,22 @@ escapar_padrao_rsync() {
     printf '%s' "$s"
 }
 
+# Detecta sistemas de arquivos da família Windows (NTFS/FAT/exFAT etc.)
+fs_eh_windows() {
+    local alvo="$1" tipo
+    command -v findmnt >/dev/null 2>&1 || return 1
+    while [ ! -e "$alvo" ] && [ "$alvo" != "/" ]; do
+        alvo="$(dirname "$alvo")"
+    done
+    tipo=$(findmnt -no FSTYPE -T "$alvo" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    case "$tipo" in
+        ntfs|ntfs3|vfat|fat|fat12|fat16|fat32|exfat|exfat-fuse|msdos|umsdos|fuseblk)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 # Lê a configuração gerada anteriormente para pré-preencher o assistente
 carregar_config_anterior() {
     PREV_ORIGEM=""
@@ -54,6 +70,7 @@ carregar_config_anterior() {
     PREV_MIRROR=1
     PREV_INTERVALO=60
     PREV_PRESERVAR=0
+    PREV_COMPAT_WINDOWS=0
     PREV_SUBDIRS=()
     PREV_EXCLUDES=()
 
@@ -70,7 +87,7 @@ carregar_config_anterior() {
         set +u
         eval "$header"
         local campo
-        for campo in ORIGEM DESTINO MODO_TODOS MIRROR INTERVALO PRESERVAR; do
+        for campo in ORIGEM DESTINO MODO_TODOS MIRROR INTERVALO PRESERVAR COMPAT_WINDOWS; do
             printf '%s' "${!campo:-}" | base64 | tr -d '\n'
             printf '\n'
         done
@@ -90,20 +107,32 @@ carregar_config_anterior() {
     mapfile -t linhas <<< "$saida"
     [ "${#linhas[@]}" -ge 8 ] || return 1
 
+    local idx_compat=-1 idx_sub=6 idx_exc=7 pos=8
+    # Formato novo: inclui COMPAT_WINDOWS (9 campos mínimos). Formato antigo: 8.
+    if [ "${#linhas[@]}" -ge 9 ]; then
+        idx_compat=6
+        idx_sub=7
+        idx_exc=8
+        pos=9
+    fi
+
     PREV_ORIGEM=$(printf '%s' "${linhas[0]}" | base64 -d)
     PREV_DESTINO=$(printf '%s' "${linhas[1]}" | base64 -d)
     PREV_MODO_TODOS=$(printf '%s' "${linhas[2]}" | base64 -d)
     PREV_MIRROR=$(printf '%s' "${linhas[3]}" | base64 -d)
     PREV_INTERVALO=$(printf '%s' "${linhas[4]}" | base64 -d)
     PREV_PRESERVAR=$(printf '%s' "${linhas[5]}" | base64 -d)
+    if [ "$idx_compat" -ge 0 ]; then
+        PREV_COMPAT_WINDOWS=$(printf '%s' "${linhas[$idx_compat]}" | base64 -d)
+    fi
 
     local qtd_subdirs qtd_excludes
-    qtd_subdirs=$(printf '%s' "${linhas[6]}" | base64 -d)
-    qtd_excludes=$(printf '%s' "${linhas[7]}" | base64 -d)
+    qtd_subdirs=$(printf '%s' "${linhas[$idx_sub]}" | base64 -d)
+    qtd_excludes=$(printf '%s' "${linhas[$idx_exc]}" | base64 -d)
     [[ "$qtd_subdirs" =~ ^[0-9]+$ ]] || qtd_subdirs=0
     [[ "$qtd_excludes" =~ ^[0-9]+$ ]] || qtd_excludes=0
 
-    local i pos=8 item
+    local i item
     for ((i=0; i<qtd_subdirs; i++)); do
         [ "$pos" -lt "${#linhas[@]}" ] || break
         item=$(printf '%s' "${linhas[$pos]}" | base64 -d)
@@ -121,6 +150,7 @@ carregar_config_anterior() {
     [[ "$PREV_MIRROR" =~ ^[01]$ ]] || PREV_MIRROR=1
     [[ "$PREV_INTERVALO" =~ ^[0-9]+$ ]] || PREV_INTERVALO=60
     [[ "$PREV_PRESERVAR" =~ ^[01]$ ]] || PREV_PRESERVAR=0
+    [[ "$PREV_COMPAT_WINDOWS" =~ ^[01]$ ]] || PREV_COMPAT_WINDOWS=0
     return 0
 }
 
@@ -405,6 +435,30 @@ configurar_backup() {
         MIRROR=0
     fi
 
+    local COMPAT_WINDOWS="$PREV_COMPAT_WINDOWS"
+    [[ "$COMPAT_WINDOWS" =~ ^[01]$ ]] || COMPAT_WINDOWS=0
+    local compat_padrao="nao"
+    [ "$COMPAT_WINDOWS" -eq 1 ] && compat_padrao="sim"
+
+    local escolha_compat
+    set +e
+    escolha_compat=$(dialog --output-fd 1 \
+        --backtitle "$BACKTITLE" \
+        --title "4/8 - Compatibilidade com Windows (NTFS/FAT/exFAT)" \
+        --default-item "$compat_padrao" \
+        --menu "Ajustar a sincronização para sistemas de arquivos Windows?\n(útil para pendrives/discos NTFS, FAT32 ou exFAT)" \
+        17 82 2 \
+        "sim" "Ativar: sem permissões/donos/symlinks especiais; nomes seguros" \
+        "nao" "Manter comportamento padrão do rsync no Linux" </dev/tty)
+    local rc_compat=$?
+    set -e
+    [ "$rc_compat" -ne 0 ] && return 0
+    if [ "$escolha_compat" = "sim" ]; then
+        COMPAT_WINDOWS=1
+    else
+        COMPAT_WINDOWS=0
+    fi
+
     local PRESERVAR="$PREV_PRESERVAR"
     [[ "$PRESERVAR" =~ ^[01]$ ]] || PRESERVAR=0
     local preservar_padrao="sim"
@@ -414,12 +468,12 @@ configurar_backup() {
     set +e
     escolha_pres=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "4/7 - Preservação de Metadados" \
+        --title "5/8 - Preservação de Metadados" \
         --default-item "$preservar_padrao" \
         --menu "Preservar metadados extras no destino?" \
-        15 80 2 \
+        16 82 2 \
         "sim" "Preservar ACLs, xattrs, hardlinks e arquivos esparsos (-A -X -H -S)" \
-        "nao" "Preservar apenas permissões, datas e links simbólicos (-a)" </dev/tty)
+        "nao" "Preservar apenas o básico (recomendado com destino Windows)" </dev/tty)
     local rc_pres=$?
     set -e
     [ "$rc_pres" -ne 0 ] && return 0
@@ -436,7 +490,7 @@ configurar_backup() {
     local entrada_exc
     entrada_exc=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "5/7 - Exclusões Adicionais" \
+        --title "6/8 - Exclusões Adicionais" \
         --inputbox "Padrões extras de exclusão, separados por espaço.\nEx.: node_modules *.tmp *.iso  (vazio = nenhum)\n\nNo modo espelho, itens excluídos também são removidos do destino." \
         12 80 "$EXCL_INPUT" </dev/tty)
     local rc_exc=$?
@@ -453,7 +507,7 @@ configurar_backup() {
         local entrada
         entrada=$(dialog --output-fd 1 \
             --backtitle "$BACKTITLE" \
-            --title "6/7 - Intervalo entre Sincronizações" \
+            --title "7/8 - Intervalo entre Sincronizações" \
             --inputbox "Intervalo em segundos (mínimo 10, máximo 86400):" \
             9 70 "$INTERVALO" </dev/tty)
         local rc_int=$?
@@ -471,7 +525,7 @@ configurar_backup() {
     [ -d "$DESTINO_INICIAL" ] || DESTINO_INICIAL="$HOME"
 
     local DESTINO
-    DESTINO=$(selecionar_diretorio "7/7 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
+    DESTINO=$(selecionar_diretorio "8/8 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
 
     if [ "$ORIGEM" = "/" ] || [ "$DESTINO" = "/" ]; then
         dialog --backtitle "$BACKTITLE" --title "Erro" \
@@ -494,6 +548,13 @@ configurar_backup() {
     local DESTINO_UUID
     DESTINO_UUID=$(uuid_do_destino "$DESTINO")
 
+    local AVISO_WIN=""
+    if [ "$COMPAT_WINDOWS" -eq 0 ]; then
+        if fs_eh_windows "$DESTINO" || fs_eh_windows "$ORIGEM"; then
+            AVISO_WIN=$'\n\nAVISO: origem ou destino parece estar em sistema de arquivos Windows\n(NTFS/FAT/exFAT). Se houver erro de permissão/symlink, reconfigure com\n"Compatibilidade com Windows" ativada (opção 4/8).'
+        fi
+    fi
+
     local RESUMO_PASTAS
     if [ "$MODO_TODOS" -eq 1 ]; then
         RESUMO_PASTAS="(Todas as pastas e arquivos visíveis da origem)"
@@ -501,7 +562,7 @@ configurar_backup() {
         RESUMO_PASTAS=$(printf ' - %s\n' "${SUBDIRS_SELECIONADAS[@]}")
     fi
 
-    local MODO_TXT AVISO_DEL="" PRESERVAR_TXT
+    local MODO_TXT AVISO_DEL="" PRESERVAR_TXT COMPAT_TXT
     if [ "$MIRROR" -eq 1 ]; then
         MODO_TXT="ESPELHO (apaga do destino o que não estiver marcado)"
         AVISO_DEL=$'\n\nATENÇÃO: o destino será espelhado; itens fora dos marcados\nserão APAGADOS (inclusive arquivos ocultos do destino).'
@@ -509,10 +570,20 @@ configurar_backup() {
         MODO_TXT="ADITIVO (mantém no destino o que já existe)"
     fi
 
+    if [ "$COMPAT_WINDOWS" -eq 1 ]; then
+        COMPAT_TXT="Ativada (Windows/NTFS/FAT/exFAT)"
+    else
+        COMPAT_TXT="Desativada (Linux padrão)"
+    fi
+
     if [ "$PRESERVAR" -eq 1 ]; then
         PRESERVAR_TXT="ACLs, xattrs, hardlinks e esparsos"
     else
-        PRESERVAR_TXT="Básicos (-a)"
+        if [ "$COMPAT_WINDOWS" -eq 1 ]; then
+            PRESERVAR_TXT="Básicos seguros (sem perms/donos/grupo/symlinks)"
+        else
+            PRESERVAR_TXT="Básicos (-a)"
+        fi
     fi
 
     local EXCL_TXT="Nenhuma"
@@ -521,7 +592,13 @@ configurar_backup() {
     # Prévia do que o modo espelho apagaria, usando a mesma seleção do backup
     local PREVIA_TXT=""
     if [ "$MIRROR" -eq 1 ]; then
-        local pargs=(-a --dry-run --itemize-changes --delete --delete-excluded --exclude='.*')
+        local pargs=()
+        if [ "$COMPAT_WINDOWS" -eq 1 ]; then
+            # Compatível com NTFS/FAT/exFAT: sem permissões/donos/grupo/dispositivos/symlinks especiais
+            pargs=(-rtv --modify-window=2 --omit-dir-times --no-owner --no-group --no-perms --dry-run --itemize-changes --delete --delete-excluded --exclude='.*')
+        else
+            pargs=(-a --dry-run --itemize-changes --delete --delete-excluded --exclude='.*')
+        fi
         local ex
         for ex in "${EXCLUDES[@]}"; do
             pargs+=("--exclude=$ex")
@@ -573,14 +650,14 @@ configurar_backup() {
     dialog --backtitle "$BACKTITLE" \
         --title "Confirmar Configuração" \
         "${OPCOES_CONFIRM[@]}" \
-        --yesno "Gerar e ativar o timer (a cada ${INTERVALO}s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nModo:        $MODO_TXT\nMetadados:   $PRESERVAR_TXT\nExclusões:   $EXCL_TXT\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nItens incluídos no backup:\n$RESUMO_PASTAS$AVISO_DEL$PREVIA_TXT" 28 80 </dev/tty
+        --yesno "Gerar e ativar o timer (a cada ${INTERVALO}s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nModo:        $MODO_TXT\nCompat.:     $COMPAT_TXT\nMetadados:   $PRESERVAR_TXT\nExclusões:   $EXCL_TXT\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nItens incluídos no backup:\n$RESUMO_PASTAS$AVISO_DEL$AVISO_WIN$PREVIA_TXT" 30 82 </dev/tty
     local rc=$?
     set -e
     [ "$rc" -ne 0 ] && return 0
 
     mkdir -p "$BIN_DIR" "$SYSTEMD_USER_DIR"
 
-    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"MIRROR=$MIRROR"$'\n'"INTERVALO=$INTERVALO"$'\n'"PRESERVAR=$PRESERVAR"$'\n'"SUBDIRS=("
+    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"MIRROR=$MIRROR"$'\n'"INTERVALO=$INTERVALO"$'\n'"PRESERVAR=$PRESERVAR"$'\n'"COMPAT_WINDOWS=$COMPAT_WINDOWS"$'\n'"SUBDIRS=("
     if [ "$MODO_TODOS" -eq 0 ]; then
         for d in "${SUBDIRS_SELECIONADAS[@]}"; do
             SUBDIRS_DECLARATION+=$'\n'"    $(printf '%q' "$d")"
@@ -606,6 +683,7 @@ $EXCLUDES_DECLARATION
 LOG_FILE="\$HOME/.local/share/rsync-gnome-sync.log"
 
 $(declare -f escapar_padrao_rsync)
+$(declare -f fs_eh_windows)
 
 mkdir -p "\$(dirname "\$LOG_FILE")"
 
@@ -696,9 +774,21 @@ if [ "\$MIRROR" -eq 1 ] && [ "\$MODO_TODOS" -eq 1 ]; then
     fi
 fi
 
-BASE_ARGS=(-av)
-if [ "\$PRESERVAR" -eq 1 ]; then
-    BASE_ARGS+=(-A -X -H -S)
+COMPAT_WINDOWS="\${COMPAT_WINDOWS:-0}"
+
+if [ "\$COMPAT_WINDOWS" -eq 1 ]; then
+    # Destinos Windows (NTFS/FAT/exFAT) não suportam bem permissões/donos/symlinks POSIX.
+    # -rtv sem -lpgoD: recursivo e horários; sem perms/donos/grupo/links/especiais.
+    BASE_ARGS=(-rtv --modify-window=2 --omit-dir-times --no-owner --no-group --no-perms)
+    if [ "\${PRESERVAR:-0}" -eq 1 ]; then
+        # Em FS Windows, ACLs/xattrs/hardlinks/esparsos costumam falhar; manter apenas o básico seguro.
+        echo "\$(date '+%Y-%m-%d %H:%M:%S') [INFO] Compatibilidade Windows ativa: metadados extras (-A -X -H -S) ignorados." >> "\$LOG_FILE"
+    fi
+else
+    BASE_ARGS=(-av)
+    if [ "\${PRESERVAR:-0}" -eq 1 ]; then
+        BASE_ARGS+=(-A -X -H -S)
+    fi
 fi
 
 ARGS=("\${BASE_ARGS[@]}" --exclude='.*')
@@ -731,6 +821,15 @@ if [ "\$MIRROR" -eq 1 ]; then
     fi
 else
     FONTES_RSYNC=("\${FONTES[@]}")
+fi
+
+# Proteções úteis para nomes/links em destinos Windows
+if [ "\$COMPAT_WINDOWS" -eq 1 ]; then
+    ARGS+=(--safe-links)
+    # Evita falha por nomes inválidos no Windows (ex.: termina com espaço/ponto, caracteres reservados).
+    if rsync --help 2>/dev/null | grep -q -- '--munge-links'; then
+        ARGS+=(--munge-links)
+    fi
 fi
 
 # A saída vai para arquivo temporário: evita carregar backups grandes na memória.
@@ -810,16 +909,25 @@ ver_status() {
     fi
 
     if carregar_config_anterior; then
-        local modo_cfg itens_cfg pres_cfg excl_cfg
+        local modo_cfg itens_cfg pres_cfg excl_cfg compat_cfg
         if [ "$PREV_MIRROR" -eq 1 ]; then
             modo_cfg="Espelho (apaga do destino o que não for marcado)"
         else
             modo_cfg="Aditivo (mantém arquivos antigos no destino)"
         fi
+        if [ "$PREV_COMPAT_WINDOWS" -eq 1 ]; then
+            compat_cfg="Ativada (Windows/NTFS/FAT/exFAT)"
+        else
+            compat_cfg="Desativada"
+        fi
         if [ "$PREV_PRESERVAR" -eq 1 ]; then
             pres_cfg="ACLs, xattrs, hardlinks e esparsos"
         else
-            pres_cfg="Básicos (-a)"
+            if [ "$PREV_COMPAT_WINDOWS" -eq 1 ]; then
+                pres_cfg="Básicos seguros (sem perms/donos/grupo/symlinks)"
+            else
+                pres_cfg="Básicos (-a)"
+            fi
         fi
 
         if [ "${#PREV_EXCLUDES[@]}" -eq 0 ]; then
@@ -841,7 +949,7 @@ ver_status() {
             itens_cfg="${itens_cfg%$'\n'}"
         fi
 
-        info_config="Origem:    $PREV_ORIGEM"$'\n'"Destino:   $PREV_DESTINO"$'\n'"Modo:      $modo_cfg"$'\n'"Metadados: $pres_cfg"$'\n'"Exclusões: $excl_cfg"$'\n'"Intervalo: ${PREV_INTERVALO}s"$'\n'"Itens:"$'\n'"$itens_cfg"
+        info_config="Origem:    $PREV_ORIGEM"$'\n'"Destino:   $PREV_DESTINO"$'\n'"Modo:      $modo_cfg"$'\n'"Compat.:   $compat_cfg"$'\n'"Metadados: $pres_cfg"$'\n'"Exclusões: $excl_cfg"$'\n'"Intervalo: ${PREV_INTERVALO}s"$'\n'"Itens:"$'\n'"$itens_cfg"
     fi
 
     if [ -f "$LOG_FILE" ]; then
