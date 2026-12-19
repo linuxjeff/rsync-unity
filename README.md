@@ -76,25 +76,31 @@ Ao abrir o programa, você verá estas opções:
 
 ## Assistente de configuração (passo a passo)
 
-### 1/8 - Diretório de origem
+### 1/9 - Diretório de origem
 - Navegador interativo de pastas.
 - Você pode entrar em pastas, subir (`..`) ou digitar o caminho manualmente.
 - A origem selecionada é a base da sincronização.
 
-### 2/8 - Seleção de pastas e arquivos
-- Lista pastas (até 2 níveis) e arquivos visíveis (nível 1) da origem.
+### 2/9 - Modo de listagem (pastas)
+- Escolha como a lista de pastas da origem será exibida:
+  - **Somente nível atual (recomendado)**: mostra apenas as pastas do primeiro nível (lista mais simples e menos confusa).
+  - **Recursivo**: inclui subpastas em profundidade.
+- O padrão é **Somente nível atual**. Se a configuração anterior já tiver subpastas aninhadas selecionadas, o modo recursivo é pré-selecionado.
+
+### 3/9 - Seleção de pastas e arquivos
+- Lista as pastas conforme o modo escolhido no passo anterior e os arquivos visíveis (nível 1) da origem.
 - Use `ESPAÇO` para marcar/desmarcar e `ENTER` para confirmar.
 - Opção `[TODOS]/`: sincroniza todo o conteúdo visível da origem.
 - Arquivos/pastas ocultos (nomes iniciados com `.`) não são exibidos para seleção e são excluídos da sincronização.
 
-### 3/8 - Modo de sincronização
+### 4/9 - Modo de sincronização
 - **Espelho (`mirror`)**: o destino fica igual ao que foi marcado na origem.
   - Arquivos/pastas no destino que não estiverem na seleção podem ser apagados.
   - Também remove do destino itens cobertos por exclusões (`--delete-excluded`).
 - **Aditivo**: apenas copia/atualiza.
   - Não apaga arquivos extras que já existam no destino.
 
-### 4/8 - Compatibilidade com Windows (NTFS/FAT/exFAT)
+### 5/9 - Compatibilidade com Windows (NTFS/FAT/exFAT)
 - **Sim**: modo recomendado para discos/partições Windows (NTFS, FAT32, exFAT), pendrives ou compartilhamentos montados com semântica Windows.
   - Usa opções mais seguras para esses sistemas de arquivos (sem preservar permissões/donos/grupo POSIX, tolerância de horário, tratamento seguro de links).
   - Reduz erros comuns como falha ao aplicar permissões, donos, symlinks ou atributos não suportados.
@@ -102,22 +108,22 @@ Ao abrir o programa, você verá estas opções:
 
 Observação: o script tenta detectar origem/destino em FS Windows e mostra aviso no resumo se a compatibilidade estiver desligada.
 
-### 5/8 - Preservação de metadados
+### 6/9 - Preservação de metadados
 - **Sim**: preserva metadados extras (`-A -X -H -S`: ACLs, xattrs, hardlinks e arquivos esparsos).
 - **Não**: preserva apenas o básico.
   - No Linux padrão: `-a`.
   - No modo compatibilidade Windows: modo básico seguro (sem perms/donos/grupo/symlinks).
 
-### 6/8 - Exclusões adicionais
+### 7/9 - Exclusões adicionais
 - Permite informar padrões extras de exclusão separados por espaço.
 - Exemplos: `node_modules *.tmp *.iso`
 - No modo espelho, itens excluídos também podem ser removidos do destino (para manter o espelho coerente).
 
-### 7/8 - Intervalo
+### 8/9 - Intervalo
 - Define o intervalo entre sincronizações em segundos.
 - Valor aceito: inteiro entre `10` e `86400`.
 
-### 8/8 - Diretório de destino
+### 9/9 - Diretório de destino
 - Navegador interativo de pastas (permite criar nova pasta).
 - O destino recebe os arquivos sincronizados.
 

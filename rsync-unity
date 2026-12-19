@@ -294,7 +294,7 @@ selecionar_diretorio() {
     done
 }
 
-# Checklist para marcar pastas (até 2 níveis) e arquivos do nível 1 da origem
+# Checklist para marcar pastas e arquivos da origem
 selecionar_subdiretorios() {
     local raiz="$1"
     shift
@@ -306,13 +306,43 @@ selecionar_subdiretorios() {
         return 1
     fi
 
+    local modo_listagem="nao"
+    local item_pre
+    for item_pre in "${preselected[@]}"; do
+        if [[ "$item_pre" == */* && "$item_pre" != "[TODOS]/" ]]; then
+            modo_listagem="sim"
+            break
+        fi
+    done
+
+    set +e
+    modo_listagem=$(dialog --output-fd 1 \
+        --backtitle "$BACKTITLE" \
+        --title "2/9 - Modo de listagem" \
+        --default-item "$modo_listagem" \
+        --menu "Como mostrar as pastas de:\n$raiz\n\nEscolha 'Nível atual' para uma lista mais simples." \
+        14 78 2 \
+        "nao" "Somente nível atual (recomendado, menos confuso)" \
+        "sim" "Recursivo (incluir subpastas em profundidade)" </dev/tty)
+    local rc_listagem=$?
+    set -e
+    [ "$rc_listagem" -ne 0 ] && return 1
+
     local pastas=() arquivos=()
 
-    while IFS= read -r dir; do
-        [ -n "$dir" ] && pastas+=("$dir")
-    done < <(find "$raiz" -mindepth 1 -maxdepth 2 \
-        \( -name '.*' -prune \) -o -type d -printf '%P\n' 2>/dev/null \
-        | LC_ALL=C sort)
+    if [ "$modo_listagem" = "sim" ]; then
+        while IFS= read -r dir; do
+            [ -n "$dir" ] && pastas+=("$dir")
+        done < <(find "$raiz" -mindepth 1 \
+            \( -name '.*' -prune \) -o -type d -printf '%P\n' 2>/dev/null \
+            | LC_ALL=C sort)
+    else
+        while IFS= read -r dir; do
+            [ -n "$dir" ] && pastas+=("$dir")
+        done < <(find "$raiz" -mindepth 1 -maxdepth 1 \
+            \( -name '.*' -prune \) -o -type d -printf '%P\n' 2>/dev/null \
+            | LC_ALL=C sort)
+    fi
 
     while IFS= read -r arq; do
         [ -n "$arq" ] && arquivos+=("$arq")
@@ -353,15 +383,23 @@ selecionar_subdiretorios() {
         itens+=("$item" "Arquivo: $item" "$estado")
     done
 
+    local titulo_lista="3/9 - Selecione Pastas e Arquivos do Backup"
+    local dica_lista="Origem: $raiz\nUse ESPAÇO para marcar/desmarcar e ENTER para confirmar."
+    if [ "$modo_listagem" = "sim" ]; then
+        dica_lista+=$'\nListagem: recursiva (inclui subpastas).'
+    else
+        dica_lista+=$'\nListagem: somente nível atual.'
+    fi
+
     while true; do
         set +e
         local escolhidos
         escolhidos=$(dialog --output-fd 1 \
             --separate-output \
             --backtitle "$BACKTITLE" \
-            --title "2/7 - Selecione Pastas e Arquivos do Backup" \
-            --checklist "Origem: $raiz\nUse ESPAÇO para marcar/desmarcar e ENTER para confirmar:" \
-            22 80 14 \
+            --title "$titulo_lista" \
+            --checklist "$dica_lista" \
+            22 84 14 \
             "${itens[@]}" </dev/tty)
         local rc=$?
         set -e
@@ -387,7 +425,7 @@ configurar_backup() {
     [ -d "$ORIGEM_INICIAL" ] || ORIGEM_INICIAL="$HOME"
 
     local ORIGEM
-    ORIGEM=$(selecionar_diretorio "1/7 - Selecione o Diretório Raiz de ORIGEM" "$ORIGEM_INICIAL" 0) || return 0
+    ORIGEM=$(selecionar_diretorio "1/9 - Selecione o Diretório Raiz de ORIGEM" "$ORIGEM_INICIAL" 0) || return 0
 
     local PRESEL=()
     if [ "$ORIGEM" = "$PREV_ORIGEM" ]; then
@@ -420,7 +458,7 @@ configurar_backup() {
     set +e
     modo=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "3/7 - Modo de Sincronização" \
+        --title "4/9 - Modo de Sincronização" \
         --default-item "$modo_padrao" \
         --menu "O que fazer com o conteúdo do DESTINO que NÃO estiver marcado?" \
         15 78 2 \
@@ -444,7 +482,7 @@ configurar_backup() {
     set +e
     escolha_compat=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "4/8 - Compatibilidade com Windows (NTFS/FAT/exFAT)" \
+        --title "5/9 - Compatibilidade com Windows (NTFS/FAT/exFAT)" \
         --default-item "$compat_padrao" \
         --menu "Ajustar a sincronização para sistemas de arquivos Windows?\n(útil para pendrives/discos NTFS, FAT32 ou exFAT)" \
         17 82 2 \
@@ -468,7 +506,7 @@ configurar_backup() {
     set +e
     escolha_pres=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "5/8 - Preservação de Metadados" \
+        --title "6/9 - Preservação de Metadados" \
         --default-item "$preservar_padrao" \
         --menu "Preservar metadados extras no destino?" \
         16 82 2 \
@@ -490,7 +528,7 @@ configurar_backup() {
     local entrada_exc
     entrada_exc=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "6/8 - Exclusões Adicionais" \
+        --title "7/9 - Exclusões Adicionais" \
         --inputbox "Padrões extras de exclusão, separados por espaço.\nEx.: node_modules *.tmp *.iso  (vazio = nenhum)\n\nNo modo espelho, itens excluídos também são removidos do destino." \
         12 80 "$EXCL_INPUT" </dev/tty)
     local rc_exc=$?
@@ -507,7 +545,7 @@ configurar_backup() {
         local entrada
         entrada=$(dialog --output-fd 1 \
             --backtitle "$BACKTITLE" \
-            --title "7/8 - Intervalo entre Sincronizações" \
+            --title "8/9 - Intervalo entre Sincronizações" \
             --inputbox "Intervalo em segundos (mínimo 10, máximo 86400):" \
             9 70 "$INTERVALO" </dev/tty)
         local rc_int=$?
@@ -525,7 +563,7 @@ configurar_backup() {
     [ -d "$DESTINO_INICIAL" ] || DESTINO_INICIAL="$HOME"
 
     local DESTINO
-    DESTINO=$(selecionar_diretorio "8/8 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
+    DESTINO=$(selecionar_diretorio "9/9 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
 
     if [ "$ORIGEM" = "/" ] || [ "$DESTINO" = "/" ]; then
         dialog --backtitle "$BACKTITLE" --title "Erro" \
