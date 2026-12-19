@@ -23,7 +23,7 @@ SERVICE_FILE="$SYSTEMD_USER_DIR/rsync-gnome-sync.service"
 TIMER_FILE="$SYSTEMD_USER_DIR/rsync-gnome-sync.timer"
 LOG_FILE="$HOME/.local/share/rsync-gnome-sync.log"
 
-BACKTITLE="Sincronização rsync + systemd (GNOME) - Debian 13"
+BACKTITLE="Sincronização rsync + systemd (Linux)"
 
 rodar_root() {
     if [ "$(id -u)" -eq 0 ]; then
@@ -71,6 +71,7 @@ carregar_config_anterior() {
     PREV_INTERVALO=60
     PREV_PRESERVAR=0
     PREV_COMPAT_WINDOWS=0
+    PREV_NOTIFICAR=1
     PREV_SUBDIRS=()
     PREV_EXCLUDES=()
 
@@ -87,7 +88,7 @@ carregar_config_anterior() {
         set +u
         eval "$header"
         local campo
-        for campo in ORIGEM DESTINO MODO_TODOS MIRROR INTERVALO PRESERVAR COMPAT_WINDOWS; do
+        for campo in ORIGEM DESTINO MODO_TODOS MIRROR INTERVALO PRESERVAR COMPAT_WINDOWS NOTIFICAR; do
             printf '%s' "${!campo:-}" | base64 | tr -d '\n'
             printf '\n'
         done
@@ -105,11 +106,19 @@ carregar_config_anterior() {
 
     local linhas=()
     mapfile -t linhas <<< "$saida"
-    [ "${#linhas[@]}" -ge 8 ] || return 1
+    [ "${#linhas[@]}" -ge 9 ] || return 1
 
-    local idx_compat=-1 idx_sub=6 idx_exc=7 pos=8
-    # Formato novo: inclui COMPAT_WINDOWS (9 campos mínimos). Formato antigo: 8.
-    if [ "${#linhas[@]}" -ge 9 ]; then
+    local idx_compat=-1 idx_notif=-1 idx_sub=6 idx_exc=7 pos=8
+    # Formato atual: inclui COMPAT_WINDOWS e NOTIFICAR (10 campos mínimos).
+    # Formato anterior: inclui COMPAT_WINDOWS (9 campos mínimos).
+    # Formato antigo: sem COMPAT_WINDOWS/NOTIFICAR.
+    if [ "${#linhas[@]}" -ge 10 ]; then
+        idx_compat=6
+        idx_notif=7
+        idx_sub=8
+        idx_exc=9
+        pos=10
+    elif [ "${#linhas[@]}" -ge 9 ]; then
         idx_compat=6
         idx_sub=7
         idx_exc=8
@@ -124,6 +133,9 @@ carregar_config_anterior() {
     PREV_PRESERVAR=$(printf '%s' "${linhas[5]}" | base64 -d)
     if [ "$idx_compat" -ge 0 ]; then
         PREV_COMPAT_WINDOWS=$(printf '%s' "${linhas[$idx_compat]}" | base64 -d)
+    fi
+    if [ "$idx_notif" -ge 0 ]; then
+        PREV_NOTIFICAR=$(printf '%s' "${linhas[$idx_notif]}" | base64 -d)
     fi
 
     local qtd_subdirs qtd_excludes
@@ -151,6 +163,7 @@ carregar_config_anterior() {
     [[ "$PREV_INTERVALO" =~ ^[0-9]+$ ]] || PREV_INTERVALO=60
     [[ "$PREV_PRESERVAR" =~ ^[01]$ ]] || PREV_PRESERVAR=0
     [[ "$PREV_COMPAT_WINDOWS" =~ ^[01]$ ]] || PREV_COMPAT_WINDOWS=0
+    [[ "$PREV_NOTIFICAR" =~ ^[01]$ ]] || PREV_NOTIFICAR=1
     return 0
 }
 
@@ -178,17 +191,22 @@ uuid_do_destino() {
 
 instalar_dependencias() {
     local faltou=0
-    command -v dialog      >/dev/null 2>&1 || faltou=1
-    command -v rsync       >/dev/null 2>&1 || faltou=1
-    command -v notify-send >/dev/null 2>&1 || faltou=1
+    command -v dialog >/dev/null 2>&1 || faltou=1
+    command -v rsync  >/dev/null 2>&1 || faltou=1
 
     if [ -f "$FIRST_RUN_MARKER" ] && [ "$faltou" -eq 0 ]; then
         return 0
     fi
 
-    echo "Primeira execução no Debian 13: instalando dialog, rsync e libnotify-bin..."
+    echo "Preparando dependências (dialog, rsync)..."
     rodar_root apt-get update
-    rodar_root env DEBIAN_FRONTEND=noninteractive apt-get install -y dialog rsync libnotify-bin
+    rodar_root env DEBIAN_FRONTEND=noninteractive apt-get install -y dialog rsync
+
+    # Notificações são opcionais (não dependem só do GNOME): tenta instalar um backend comum.
+    if ! command -v notify-send >/dev/null 2>&1 && ! command -v gdbus >/dev/null 2>&1 \
+        && ! command -v kdialog >/dev/null 2>&1 && ! command -v zenity >/dev/null 2>&1; then
+        rodar_root env DEBIAN_FRONTEND=noninteractive apt-get install -y libnotify-bin 2>/dev/null || true
+    fi
 
     date '+%Y-%m-%d %H:%M:%S' > "$FIRST_RUN_MARKER"
 }
@@ -318,7 +336,7 @@ selecionar_subdiretorios() {
     set +e
     modo_listagem=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "2/9 - Modo de listagem" \
+        --title "2/10 - Modo de listagem" \
         --default-item "$modo_listagem" \
         --menu "Como mostrar as pastas de:\n$raiz\n\nEscolha 'Nível atual' para uma lista mais simples." \
         14 78 2 \
@@ -383,7 +401,7 @@ selecionar_subdiretorios() {
         itens+=("$item" "Arquivo: $item" "$estado")
     done
 
-    local titulo_lista="3/9 - Selecione Pastas e Arquivos do Backup"
+    local titulo_lista="3/10 - Selecione Pastas e Arquivos do Backup"
     local dica_lista="Origem: $raiz\nUse ESPAÇO para marcar/desmarcar e ENTER para confirmar."
     if [ "$modo_listagem" = "sim" ]; then
         dica_lista+=$'\nListagem: recursiva (inclui subpastas).'
@@ -425,7 +443,7 @@ configurar_backup() {
     [ -d "$ORIGEM_INICIAL" ] || ORIGEM_INICIAL="$HOME"
 
     local ORIGEM
-    ORIGEM=$(selecionar_diretorio "1/9 - Selecione o Diretório Raiz de ORIGEM" "$ORIGEM_INICIAL" 0) || return 0
+    ORIGEM=$(selecionar_diretorio "1/10 - Selecione o Diretório Raiz de ORIGEM" "$ORIGEM_INICIAL" 0) || return 0
 
     local PRESEL=()
     if [ "$ORIGEM" = "$PREV_ORIGEM" ]; then
@@ -458,7 +476,7 @@ configurar_backup() {
     set +e
     modo=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "4/9 - Modo de Sincronização" \
+        --title "4/10 - Modo de Sincronização" \
         --default-item "$modo_padrao" \
         --menu "O que fazer com o conteúdo do DESTINO que NÃO estiver marcado?" \
         15 78 2 \
@@ -482,7 +500,7 @@ configurar_backup() {
     set +e
     escolha_compat=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "5/9 - Compatibilidade com Windows (NTFS/FAT/exFAT)" \
+        --title "5/10 - Compatibilidade com Windows (NTFS/FAT/exFAT)" \
         --default-item "$compat_padrao" \
         --menu "Ajustar a sincronização para sistemas de arquivos Windows?\n(útil para pendrives/discos NTFS, FAT32 ou exFAT)" \
         17 82 2 \
@@ -506,7 +524,7 @@ configurar_backup() {
     set +e
     escolha_pres=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "6/9 - Preservação de Metadados" \
+        --title "6/10 - Preservação de Metadados" \
         --default-item "$preservar_padrao" \
         --menu "Preservar metadados extras no destino?" \
         16 82 2 \
@@ -528,7 +546,7 @@ configurar_backup() {
     local entrada_exc
     entrada_exc=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "7/9 - Exclusões Adicionais" \
+        --title "7/10 - Exclusões Adicionais" \
         --inputbox "Padrões extras de exclusão, separados por espaço.\nEx.: node_modules *.tmp *.iso  (vazio = nenhum)\n\nNo modo espelho, itens excluídos também são removidos do destino." \
         12 80 "$EXCL_INPUT" </dev/tty)
     local rc_exc=$?
@@ -545,7 +563,7 @@ configurar_backup() {
         local entrada
         entrada=$(dialog --output-fd 1 \
             --backtitle "$BACKTITLE" \
-            --title "8/9 - Intervalo entre Sincronizações" \
+            --title "8/10 - Intervalo entre Sincronizações" \
             --inputbox "Intervalo em segundos (mínimo 10, máximo 86400):" \
             9 70 "$INTERVALO" </dev/tty)
         local rc_int=$?
@@ -559,11 +577,35 @@ configurar_backup() {
             --msgbox "Digite um número inteiro entre 10 e 86400 segundos." 7 62 </dev/tty
     done
 
+    local NOTIFICAR="$PREV_NOTIFICAR"
+    [[ "$NOTIFICAR" =~ ^[01]$ ]] || NOTIFICAR=1
+    local notif_padrao="sim"
+    [ "$NOTIFICAR" -eq 0 ] && notif_padrao="nao"
+
+    local escolha_notif
+    set +e
+    escolha_notif=$(dialog --output-fd 1 \
+        --backtitle "$BACKTITLE" \
+        --title "9/10 - Notificações" \
+        --default-item "$notif_padrao" \
+        --menu "Mostrar notificações quando a sincronização terminar/falhar?" \
+        14 80 2 \
+        "sim" "Ativar notificações (recomendado)" \
+        "nao" "Não mostrar notificações (apenas log)" </dev/tty)
+    local rc_notif=$?
+    set -e
+    [ "$rc_notif" -ne 0 ] && return 0
+    if [ "$escolha_notif" = "sim" ]; then
+        NOTIFICAR=1
+    else
+        NOTIFICAR=0
+    fi
+
     local DESTINO_INICIAL="${PREV_DESTINO:-$HOME}"
     [ -d "$DESTINO_INICIAL" ] || DESTINO_INICIAL="$HOME"
 
     local DESTINO
-    DESTINO=$(selecionar_diretorio "9/9 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
+    DESTINO=$(selecionar_diretorio "10/10 - Selecione o Diretório de DESTINO" "$DESTINO_INICIAL" 1) || return 0
 
     if [ "$ORIGEM" = "/" ] || [ "$DESTINO" = "/" ]; then
         dialog --backtitle "$BACKTITLE" --title "Erro" \
@@ -589,7 +631,7 @@ configurar_backup() {
     local AVISO_WIN=""
     if [ "$COMPAT_WINDOWS" -eq 0 ]; then
         if fs_eh_windows "$DESTINO" || fs_eh_windows "$ORIGEM"; then
-            AVISO_WIN=$'\n\nAVISO: origem ou destino parece estar em sistema de arquivos Windows\n(NTFS/FAT/exFAT). Se houver erro de permissão/symlink, reconfigure com\n"Compatibilidade com Windows" ativada (opção 4/8).'
+            AVISO_WIN=$'\n\nAVISO: origem ou destino parece estar em sistema de arquivos Windows\n(NTFS/FAT/exFAT). Se houver erro de permissão/symlink, reconfigure com\n"Compatibilidade com Windows" ativada.'
         fi
     fi
 
@@ -626,6 +668,9 @@ configurar_backup() {
 
     local EXCL_TXT="Nenhuma"
     [ "${#EXCLUDES[@]}" -gt 0 ] && EXCL_TXT="${EXCLUDES[*]}"
+
+    local NOTIF_TXT="Desativadas"
+    [ "$NOTIFICAR" -eq 1 ] && NOTIF_TXT="Ativadas (auto: notify-send/gdbus/kdialog/zenity)"
 
     # Prévia do que o modo espelho apagaria, usando a mesma seleção do backup
     local PREVIA_TXT=""
@@ -688,14 +733,14 @@ configurar_backup() {
     dialog --backtitle "$BACKTITLE" \
         --title "Confirmar Configuração" \
         "${OPCOES_CONFIRM[@]}" \
-        --yesno "Gerar e ativar o timer (a cada ${INTERVALO}s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nModo:        $MODO_TXT\nCompat.:     $COMPAT_TXT\nMetadados:   $PRESERVAR_TXT\nExclusões:   $EXCL_TXT\nOcultos:     Excluídos (.*)\nNotificação: GNOME\n\nItens incluídos no backup:\n$RESUMO_PASTAS$AVISO_DEL$AVISO_WIN$PREVIA_TXT" 30 82 </dev/tty
+        --yesno "Gerar e ativar o timer (a cada ${INTERVALO}s)?\n\nOrigem:      $ORIGEM\nDestino:     $DESTINO\nModo:        $MODO_TXT\nCompat.:     $COMPAT_TXT\nMetadados:   $PRESERVAR_TXT\nExclusões:   $EXCL_TXT\nOcultos:     Excluídos (.*)\nNotificação: $NOTIF_TXT\n\nItens incluídos no backup:\n$RESUMO_PASTAS$AVISO_DEL$AVISO_WIN$PREVIA_TXT" 30 82 </dev/tty
     local rc=$?
     set -e
     [ "$rc" -ne 0 ] && return 0
 
     mkdir -p "$BIN_DIR" "$SYSTEMD_USER_DIR"
 
-    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"MIRROR=$MIRROR"$'\n'"INTERVALO=$INTERVALO"$'\n'"PRESERVAR=$PRESERVAR"$'\n'"COMPAT_WINDOWS=$COMPAT_WINDOWS"$'\n'"SUBDIRS=("
+    local SUBDIRS_DECLARATION="MODO_TODOS=$MODO_TODOS"$'\n'"MIRROR=$MIRROR"$'\n'"INTERVALO=$INTERVALO"$'\n'"PRESERVAR=$PRESERVAR"$'\n'"COMPAT_WINDOWS=$COMPAT_WINDOWS"$'\n'"NOTIFICAR=$NOTIFICAR"$'\n'"SUBDIRS=("
     if [ "$MODO_TODOS" -eq 0 ]; then
         for d in "${SUBDIRS_SELECIONADAS[@]}"; do
             SUBDIRS_DECLARATION+=$'\n'"    $(printf '%q' "$d")"
@@ -742,8 +787,37 @@ enviar_notificacao() {
     local titulo="\$1"
     local mensagem="\$2"
     local urgencia="\${3:-normal}"
-    command -v notify-send >/dev/null 2>&1 && \
-        notify-send -a "rsync Sync" -u "\$urgencia" "\$titulo" "\$mensagem" || true
+
+    [ "\${NOTIFICAR:-1}" = "1" ] || return 0
+
+    # Backend 1: libnotify (notify-send) - funciona em GNOME, KDE, XFCE e outros.
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "rsync Sync" -u "\$urgencia" "\$titulo" "\$mensagem" >/dev/null 2>&1 && return 0
+    fi
+
+    # Backend 2: freedesktop Notifications via gdbus (DBus de sessão).
+    if command -v gdbus >/dev/null 2>&1; then
+        local prio=1
+        case "\$urgencia" in
+            low) prio=0 ;;
+            critical) prio=2 ;;
+            *) prio=1 ;;
+        esac
+        gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            "rsync Sync" 0 "" "\$titulo" "\$mensagem" "[]" "{\\"urgency\\": <byte \$prio>}" 5000 >/dev/null 2>&1 && return 0
+    fi
+
+    # Backend 3/4: alternativas comuns em outros ambientes desktop.
+    if command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "\$titulo" --passivepopup "\$mensagem" 8 >/dev/null 2>&1 && return 0
+    fi
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --notification --text="\$titulo: \$mensagem" >/dev/null 2>&1 && return 0
+    fi
+
+    return 0
 }
 
 if [ ! -d "\$ORIGEM" ]; then
@@ -898,7 +972,7 @@ EOF
 
     salvar_arquivo "$SERVICE_FILE" 644 <<EOF
 [Unit]
-Description=Sincroniza diretórios selecionados com rsync (sem arquivos ocultos) e notifica no GNOME
+Description=Sincroniza diretórios selecionados com rsync (sem arquivos ocultos) e notifica no desktop (opcional)
 After=graphical-session.target
 
 [Service]
@@ -947,7 +1021,7 @@ ver_status() {
     fi
 
     if carregar_config_anterior; then
-        local modo_cfg itens_cfg pres_cfg excl_cfg compat_cfg
+        local modo_cfg itens_cfg pres_cfg excl_cfg compat_cfg notif_cfg
         if [ "$PREV_MIRROR" -eq 1 ]; then
             modo_cfg="Espelho (apaga do destino o que não for marcado)"
         else
@@ -957,6 +1031,11 @@ ver_status() {
             compat_cfg="Ativada (Windows/NTFS/FAT/exFAT)"
         else
             compat_cfg="Desativada"
+        fi
+        if [ "$PREV_NOTIFICAR" -eq 1 ]; then
+            notif_cfg="Ativadas"
+        else
+            notif_cfg="Desativadas"
         fi
         if [ "$PREV_PRESERVAR" -eq 1 ]; then
             pres_cfg="ACLs, xattrs, hardlinks e esparsos"
@@ -987,7 +1066,7 @@ ver_status() {
             itens_cfg="${itens_cfg%$'\n'}"
         fi
 
-        info_config="Origem:    $PREV_ORIGEM"$'\n'"Destino:   $PREV_DESTINO"$'\n'"Modo:      $modo_cfg"$'\n'"Compat.:   $compat_cfg"$'\n'"Metadados: $pres_cfg"$'\n'"Exclusões: $excl_cfg"$'\n'"Intervalo: ${PREV_INTERVALO}s"$'\n'"Itens:"$'\n'"$itens_cfg"
+        info_config="Origem:    $PREV_ORIGEM"$'\n'"Destino:   $PREV_DESTINO"$'\n'"Modo:      $modo_cfg"$'\n'"Compat.:   $compat_cfg"$'\n'"Notificar: $notif_cfg"$'\n'"Metadados: $pres_cfg"$'\n'"Exclusões: $excl_cfg"$'\n'"Intervalo: ${PREV_INTERVALO}s"$'\n'"Itens:"$'\n'"$itens_cfg"
     fi
 
     if [ -f "$LOG_FILE" ]; then
@@ -1018,7 +1097,7 @@ executar_agora() {
     fi
 
     dialog --backtitle "$BACKTITLE" --title "Execução Disparada" \
-        --msgbox "Sincronização executada!\n\nSe houve arquivos novos ou alterados, uma notificação aparecerá no GNOME.\nDetalhes em: $LOG_FILE" 10 70 </dev/tty
+        --msgbox "Sincronização executada!\n\nSe houver arquivos novos/alterados e as notificações estiverem ativadas,\nvocê receberá um aviso no desktop.\nDetalhes em: $LOG_FILE" 11 74 </dev/tty
 }
 
 alternar_timer() {
@@ -1084,7 +1163,7 @@ while true; do
     set +e
     ACAO=$(dialog --output-fd 1 \
         --backtitle "$BACKTITLE" \
-        --title "Menu Principal - Backup rsync (GNOME)" \
+        --title "Menu Principal - Backup rsync (Linux)" \
         --cancel-label "Sair" \
         --menu "Estado atual do agendamento: $STATUS_RESUMO\nEscolha uma opção:" \
         17 76 6 \

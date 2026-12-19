@@ -1,8 +1,8 @@
 # rsync-unity
 
-Assistente interativo (TUI com `dialog`) para configurar sincronizações periódicas com `rsync` no Linux, usando `systemd --user` (timer + service) e notificações no GNOME.
+Assistente interativo (TUI com `dialog`) para configurar sincronizações periódicas com `rsync` no Linux, usando `systemd --user` (timer + service) e notificações de desktop opcionais.
 
-O script foi pensado para uso no Debian 13/GNOME, mas pode funcionar em outras distribuições Linux com `systemd` de usuário, `rsync`, `dialog` e `notify-send`.
+O script foi pensado para uso no Debian 13, mas pode funcionar em outras distribuições Linux com sessão de usuário `systemd`, `bash`, `rsync` e `dialog`. As notificações são opcionais e usam o backend disponível no ambiente (não dependem só do GNOME).
 
 ## O que o programa faz
 
@@ -11,7 +11,7 @@ O script foi pensado para uso no Debian 13/GNOME, mas pode funcionar em outras d
   - serviço: `~/.config/systemd/user/rsync-gnome-sync.service`
   - timer: `~/.config/systemd/user/rsync-gnome-sync.timer`
 - Executa a sincronização no intervalo definido (em segundos).
-- Mostra notificações no GNOME ao concluir, ao avisar ou ao falhar.
+- Pode mostrar notificações no desktop ao concluir, avisar ou falhar (opcional).
 - Registra logs em `~/.local/share/rsync-gnome-sync.log`.
 - Permite reconfigurar, testar, pausar/retomar e remover a automação pelo menu.
 
@@ -19,12 +19,12 @@ O script foi pensado para uso no Debian 13/GNOME, mas pode funcionar em outras d
 
 - Linux com `systemd` (sessão de usuário disponível via `systemctl --user`).
 - Bash.
-- Pacotes/ferramentas:
+- Pacotes/ferramentas obrigatórias:
   - `dialog` (interface no terminal)
   - `rsync` (sincronização)
-  - `notify-send` (`libnotify-bin`, notificações no GNOME)
+- Opcional (para notificações): `notify-send`/`libnotify-bin`, `gdbus`, `kdialog` ou `zenity` (o script detecta automaticamente).
 
-Na primeira execução, o script tenta instalar automaticamente `dialog`, `rsync` e `libnotify-bin` com `apt-get` (pede `sudo` apenas para essa etapa).
+Na primeira execução, o script tenta instalar automaticamente `dialog` e `rsync` com `apt-get` (pede `sudo` apenas para essa etapa). Também tenta instalar `libnotify-bin` quando possível, mas notificações não são obrigatórias.
 
 ## Como usar
 
@@ -55,7 +55,7 @@ Ao abrir o programa, você verá estas opções:
 2. **Ver status atual e últimas linhas do log**
    - Mostra se o timer está ativo/pausado.
    - Mostra próxima execução agendada.
-   - Mostra a configuração atual (origem, destino, modo, compatibilidade, metadados, exclusões, intervalo e itens).
+   - Mostra a configuração atual (origem, destino, modo, compatibilidade, notificações, metadados, exclusões, intervalo e itens).
    - Mostra as últimas linhas do log.
 
 3. **Executar sincronização agora (teste imediato)**
@@ -76,31 +76,31 @@ Ao abrir o programa, você verá estas opções:
 
 ## Assistente de configuração (passo a passo)
 
-### 1/9 - Diretório de origem
+### 1/10 - Diretório de origem
 - Navegador interativo de pastas.
 - Você pode entrar em pastas, subir (`..`) ou digitar o caminho manualmente.
 - A origem selecionada é a base da sincronização.
 
-### 2/9 - Modo de listagem (pastas)
+### 2/10 - Modo de listagem (pastas)
 - Escolha como a lista de pastas da origem será exibida:
   - **Somente nível atual (recomendado)**: mostra apenas as pastas do primeiro nível (lista mais simples e menos confusa).
   - **Recursivo**: inclui subpastas em profundidade.
 - O padrão é **Somente nível atual**. Se a configuração anterior já tiver subpastas aninhadas selecionadas, o modo recursivo é pré-selecionado.
 
-### 3/9 - Seleção de pastas e arquivos
+### 3/10 - Seleção de pastas e arquivos
 - Lista as pastas conforme o modo escolhido no passo anterior e os arquivos visíveis (nível 1) da origem.
 - Use `ESPAÇO` para marcar/desmarcar e `ENTER` para confirmar.
 - Opção `[TODOS]/`: sincroniza todo o conteúdo visível da origem.
 - Arquivos/pastas ocultos (nomes iniciados com `.`) não são exibidos para seleção e são excluídos da sincronização.
 
-### 4/9 - Modo de sincronização
+### 4/10 - Modo de sincronização
 - **Espelho (`mirror`)**: o destino fica igual ao que foi marcado na origem.
   - Arquivos/pastas no destino que não estiverem na seleção podem ser apagados.
   - Também remove do destino itens cobertos por exclusões (`--delete-excluded`).
 - **Aditivo**: apenas copia/atualiza.
   - Não apaga arquivos extras que já existam no destino.
 
-### 5/9 - Compatibilidade com Windows (NTFS/FAT/exFAT)
+### 5/10 - Compatibilidade com Windows (NTFS/FAT/exFAT)
 - **Sim**: modo recomendado para discos/partições Windows (NTFS, FAT32, exFAT), pendrives ou compartilhamentos montados com semântica Windows.
   - Usa opções mais seguras para esses sistemas de arquivos (sem preservar permissões/donos/grupo POSIX, tolerância de horário, tratamento seguro de links).
   - Reduz erros comuns como falha ao aplicar permissões, donos, symlinks ou atributos não suportados.
@@ -108,22 +108,27 @@ Ao abrir o programa, você verá estas opções:
 
 Observação: o script tenta detectar origem/destino em FS Windows e mostra aviso no resumo se a compatibilidade estiver desligada.
 
-### 6/9 - Preservação de metadados
+### 6/10 - Preservação de metadados
 - **Sim**: preserva metadados extras (`-A -X -H -S`: ACLs, xattrs, hardlinks e arquivos esparsos).
 - **Não**: preserva apenas o básico.
   - No Linux padrão: `-a`.
   - No modo compatibilidade Windows: modo básico seguro (sem perms/donos/grupo/symlinks).
 
-### 7/9 - Exclusões adicionais
+### 7/10 - Exclusões adicionais
 - Permite informar padrões extras de exclusão separados por espaço.
 - Exemplos: `node_modules *.tmp *.iso`
 - No modo espelho, itens excluídos também podem ser removidos do destino (para manter o espelho coerente).
 
-### 8/9 - Intervalo
+### 8/10 - Intervalo
 - Define o intervalo entre sincronizações em segundos.
 - Valor aceito: inteiro entre `10` e `86400`.
 
-### 9/9 - Diretório de destino
+### 9/10 - Notificações
+- Permite escolher se o script vai ou não mostrar notificações de desktop.
+- **Sim**: envia avisos de sucesso/aviso/erro.
+- **Não**: não envia notificações (o resultado continua no log).
+
+### 10/10 - Diretório de destino
 - Navegador interativo de pastas (permite criar nova pasta).
 - O destino recebe os arquivos sincronizados.
 
@@ -161,10 +166,13 @@ O script inclui proteções para reduzir risco de sincronização destrutiva:
 
 ## Notificações e logs
 
-- Notificações são enviadas com `notify-send` (app: `rsync Sync`) quando há:
-  - itens sincronizados,
-  - aviso (ex.: código 24 do rsync),
-  - erro (origem ausente, destino na unidade errada, falha do rsync etc.).
+- As notificações são opcionais (podem ser desativadas no assistente).
+- Quando ativadas, o script tenta usar automaticamente o backend disponível:
+  - `notify-send` (libnotify; GNOME/KDE/XFCE/etc.)
+  - `gdbus` (DBus `org.freedesktop.Notifications`)
+  - `kdialog` (KDE)
+  - `zenity` (fallback)
+- Eventos notificados (quando ativado): itens sincronizados, aviso (ex.: código 24 do rsync) e erros.
 - O log registra cada execução com data/hora e código de retorno do `rsync`.
 - Código `24` do `rsync` (arquivos alterados durante a cópia) é tratado como aviso, não como falha grave.
 
@@ -207,6 +215,7 @@ tail -n 50 ~/.local/share/rsync-gnome-sync.log
 - O modo espelho pode apagar dados no destino; revise a prévia com atenção.
 - Para destinos Windows (NTFS/FAT/exFAT), prefira ativar a compatibilidade Windows para evitar erros de metadados/permissões.
 - O script foi projetado para sessões de usuário com `systemd`; em ambientes sem `systemctl --user` ele não funcionará.
+- As notificações dependem de uma sessão gráfica/DBus de usuário disponível no momento da execução.
 - O agendamento usa timer do `systemd` (não `cron`).
 
 ## Estrutura do projeto
