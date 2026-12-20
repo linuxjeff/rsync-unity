@@ -62,7 +62,9 @@ fs_eh_windows() {
     return 1
 }
 
-# Lê a configuração gerada anteriormente para pré-preencher o assistente
+# Lê a configuração gerada anteriormente para pré-preencher o assistente.
+# O cabeçalho é gerado por este próprio script (printf %q). A leitura usa
+# um subshell com eval restrito ao cabeçalho extraído para decodificar com fidelidade.
 carregar_config_anterior() {
     PREV_ORIGEM=""
     PREV_DESTINO=""
@@ -81,6 +83,20 @@ carregar_config_anterior() {
     header=$(sed -n '1,/^LOG_FILE=/p' "$SYNC_SCRIPT" 2>/dev/null \
         | sed -e '1{/^#!/d}' -e '/^set -u$/d')
     [ -n "$header" ] || return 1
+
+    # Só aceita cabeçalho com atribuições/arrays esperados (defesa extra).
+    # Remove LOG_FILE (pode conter $HOME) antes da validação/parse.
+    header=$(printf '%s\n' "$header" | sed '/^LOG_FILE=/d')
+    if printf '%s\n' "$header" | grep -Eq '[\`]|\$\(|[;&|<>]'; then
+        return 1
+    fi
+    if printf '%s\n' "$header" | grep -Eqv '^[[:space:]]*([A-Z_]+=(.*)|[[:space:]]+.*|\))[[:space:]]*$'; then
+        return 1
+    fi
+
+    local tem_compat=0 tem_notif=0
+    printf '%s\n' "$header" | grep -q '^COMPAT_WINDOWS=' && tem_compat=1
+    printf '%s\n' "$header" | grep -q '^NOTIFICAR=' && tem_notif=1
 
     # Codifica cada campo em base64 para aceitar caminhos com espaços, aspas e quebras.
     local saida
@@ -106,23 +122,15 @@ carregar_config_anterior() {
 
     local linhas=()
     mapfile -t linhas <<< "$saida"
-    [ "${#linhas[@]}" -ge 9 ] || return 1
+    [ "${#linhas[@]}" -ge 8 ] || return 1
 
     local idx_compat=-1 idx_notif=-1 idx_sub=6 idx_exc=7 pos=8
-    # Formato atual: inclui COMPAT_WINDOWS e NOTIFICAR (10 campos mínimos).
-    # Formato anterior: inclui COMPAT_WINDOWS (9 campos mínimos).
-    # Formato antigo: sem COMPAT_WINDOWS/NOTIFICAR.
-    if [ "${#linhas[@]}" -ge 10 ]; then
-        idx_compat=6
-        idx_notif=7
-        idx_sub=8
-        idx_exc=9
-        pos=10
-    elif [ "${#linhas[@]}" -ge 9 ]; then
-        idx_compat=6
-        idx_sub=7
-        idx_exc=8
-        pos=9
+    if [ "$tem_compat" -eq 1 ] && [ "$tem_notif" -eq 1 ] && [ "${#linhas[@]}" -ge 10 ]; then
+        idx_compat=6; idx_notif=7; idx_sub=8; idx_exc=9; pos=10
+    elif [ "$tem_compat" -eq 1 ] && [ "${#linhas[@]}" -ge 9 ]; then
+        idx_compat=6; idx_sub=7; idx_exc=8; pos=9
+    else
+        idx_compat=-1; idx_notif=-1; idx_sub=6; idx_exc=7; pos=8
     fi
 
     PREV_ORIGEM=$(printf '%s' "${linhas[0]}" | base64 -d)
@@ -722,6 +730,9 @@ configurar_backup() {
         else
             PREVIA_TXT=$'\n\nPrévia: nada será apagado do destino.'
         fi
+        if [ "$COMPAT_WINDOWS" -eq 1 ]; then
+            PREVIA_TXT+=$'\n\nAviso (compat. Windows): links simbólicos e metadados POSIX não são preservados.'
+        fi
     fi
 
     local OPCOES_CONFIRM=()
@@ -796,6 +807,7 @@ enviar_notificacao() {
     fi
 
     # Backend 2: freedesktop Notifications via gdbus (DBus de sessão).
+    # Dica de urgência via hints (best-effort; alguns ambientes podem ignorar).
     if command -v gdbus >/dev/null 2>&1; then
         local prio=1
         case "\$urgencia" in
@@ -807,6 +819,11 @@ enviar_notificacao() {
             --object-path /org/freedesktop/Notifications \
             --method org.freedesktop.Notifications.Notify \
             "rsync Sync" 0 "" "\$titulo" "\$mensagem" "[]" "{\\"urgency\\": <byte \$prio>}" 5000 >/dev/null 2>&1 && return 0
+        # Fallback sem hints (compatibilidade máxima)
+        gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            "rsync Sync" 0 "" "\$titulo" "\$mensagem" "[]" "{}" 5000 >/dev/null 2>&1 && return 0
     fi
 
     # Backend 3/4: alternativas comuns em outros ambientes desktop.
@@ -874,6 +891,14 @@ if [ "\$MIRROR" -eq 1 ] && [ "\$FALTANDO" -gt 0 ]; then
     exit 1
 fi
 
+# Segurança também no aditivo: item ausente pode indicar origem/montagem incorreta.
+if [ "\$MIRROR" -eq 0 ] && [ "\$FALTANDO" -gt 0 ]; then
+    msg="Sincronização cancelada: \$FALTANDO item(ns) marcado(s) não existe(m) em \$ORIGEM. Verifique a origem/montagem."
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERRO] \$msg" >> "\$LOG_FILE"
+    enviar_notificacao "Falha no rsync" "\$msg" "critical"
+    exit 1
+fi
+
 # Segurança extra: origem visível vazia (ex.: montagem ausente) não pode esvaziar o destino.
 if [ "\$MIRROR" -eq 1 ] && [ "\$MODO_TODOS" -eq 1 ]; then
     PRIMEIRO_ORIGEM=\$(find "\$ORIGEM" -mindepth 1 -maxdepth 1 ! -name '.*' -print -quit 2>/dev/null || true)
@@ -911,28 +936,29 @@ done
 if [ "\$MIRROR" -eq 1 ]; then
     # Espelho: o destino fica idêntico ao que foi marcado na origem.
     ARGS+=(--delete --delete-excluded)
-    if [ "\$MODO_TODOS" -eq 1 ]; then
-        FONTES_RSYNC=("\$ORIGEM/")
-    else
-        for sub in "\${SUBDIRS[@]}"; do
-            PARTES=()
-            IFS='/' read -ra PARTES <<< "\$sub"
-            CAMINHO=""
-            for ((k=0; k<\${#PARTES[@]}-1; k++)); do
-                CAMINHO+="/\$(escapar_padrao_rsync "\${PARTES[k]}")"
-                ARGS+=("--include=\${CAMINHO}/")
-            done
-            if [ -d "\$ORIGEM/\$sub" ]; then
-                ARGS+=("--include=/\$(escapar_padrao_rsync "\$sub")/***")
-            elif [ -f "\$ORIGEM/\$sub" ]; then
-                ARGS+=("--include=/\$(escapar_padrao_rsync "\$sub")")
-            fi
-        done
-        ARGS+=("--exclude=*")
-        FONTES_RSYNC=("\$ORIGEM/")
-    fi
+fi
+
+if [ "\$MODO_TODOS" -eq 1 ]; then
+    FONTES_RSYNC=("\$ORIGEM/")
 else
-    FONTES_RSYNC=("\${FONTES[@]}")
+    # Seleção específica: usa raiz + includes para preservar caminhos relativos
+    # (funciona tanto no modo espelho quanto no aditivo).
+    for sub in "\${SUBDIRS[@]}"; do
+        PARTES=()
+        IFS='/' read -ra PARTES <<< "\$sub"
+        CAMINHO=""
+        for ((k=0; k<\${#PARTES[@]}-1; k++)); do
+            CAMINHO+="/\$(escapar_padrao_rsync "\${PARTES[k]}")"
+            ARGS+=("--include=\${CAMINHO}/")
+        done
+        if [ -d "\$ORIGEM/\$sub" ]; then
+            ARGS+=("--include=/\$(escapar_padrao_rsync "\$sub")/***")
+        elif [ -f "\$ORIGEM/\$sub" ]; then
+            ARGS+=("--include=/\$(escapar_padrao_rsync "\$sub")")
+        fi
+    done
+    ARGS+=("--exclude=*")
+    FONTES_RSYNC=("\$ORIGEM/")
 fi
 
 # Proteções úteis para nomes/links em destinos Windows
