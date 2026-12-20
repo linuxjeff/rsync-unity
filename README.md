@@ -24,7 +24,7 @@ O script foi pensado para uso no Debian 13, mas pode funcionar em outras distrib
   - `rsync` (sincronização)
 - Opcional (para notificações): `notify-send`/`libnotify-bin`, `gdbus`, `kdialog` ou `zenity` (o script detecta automaticamente).
 
-Na primeira execução, o script tenta instalar automaticamente `dialog` e `rsync` com `apt-get` (pede `sudo` apenas para essa etapa). Também tenta instalar `libnotify-bin` quando possível, mas notificações não são obrigatórias.
+Na primeira execução, o script tenta instalar automaticamente `dialog` e `rsync` com `apt-get` (pede `sudo` apenas para essa etapa). Também tenta instalar `libnotify-bin` quando possível; notificações são opcionais.
 
 ## Como usar
 
@@ -76,6 +76,8 @@ Ao abrir o programa, você verá estas opções:
 
 ## Assistente de configuração (passo a passo)
 
+> Dica: para aplicar mudanças em uma configuração já existente (novas opções/correções), reexecute o assistente pela opção **1** do menu.
+
 ### 1/10 - Diretório de origem
 - Navegador interativo de pastas.
 - Você pode entrar em pastas, subir (`..`) ou digitar o caminho manualmente.
@@ -99,11 +101,13 @@ Ao abrir o programa, você verá estas opções:
   - Também remove do destino itens cobertos por exclusões (`--delete-excluded`).
 - **Aditivo**: apenas copia/atualiza.
   - Não apaga arquivos extras que já existam no destino.
+  - Itens selecionados em subpastas preservam o caminho relativo no destino (ex.: selecionar `pai/filho` copia para `DESTINO/pai/filho`).
 
 ### 5/10 - Compatibilidade com Windows (NTFS/FAT/exFAT)
 - **Sim**: modo recomendado para discos/partições Windows (NTFS, FAT32, exFAT), pendrives ou compartilhamentos montados com semântica Windows.
   - Usa opções mais seguras para esses sistemas de arquivos (sem preservar permissões/donos/grupo POSIX, tolerância de horário, tratamento seguro de links).
   - Reduz erros comuns como falha ao aplicar permissões, donos, symlinks ou atributos não suportados.
+  - Links simbólicos podem não ser preservados como symlinks nesse modo (compatibilidade/praticidade em FS Windows).
 - **Não**: mantém o comportamento padrão Linux (`rsync -a`).
 
 Observação: o script tenta detectar origem/destino em FS Windows e mostra aviso no resumo se a compatibilidade estiver desligada.
@@ -151,7 +155,7 @@ O script inclui proteções para reduzir risco de sincronização destrutiva:
 - Não permite origem e destino iguais.
 - Não permite origem dentro do destino nem destino dentro da origem.
 - Salva o UUID do sistema de arquivos do destino (quando disponível) e cancela a execução se o destino não estiver montado na unidade esperada.
-- No modo espelho com itens selecionados: cancela se algum item marcado não existir na origem (evita apagar dados no destino por seleção quebrada).
+- Se algum item marcado não existir na origem, a sincronização é cancelada (proteção contra origem/montagem incorreta), tanto no modo espelho quanto no aditivo.
 - No modo espelho com "TODOS": cancela se a origem estiver vazia (sem itens visíveis) e o destino não estiver vazio (proteção contra origem desmontada).
 - Arquivos ocultos (`.*`) são excluídos por padrão.
 - O log é rotacionado automaticamente quando passa de ~2 MB (mantém as últimas 5000 linhas).
@@ -213,7 +217,9 @@ tail -n 50 ~/.local/share/rsync-gnome-sync.log
 - O assistente seleciona pastas até 2 níveis e arquivos apenas no nível 1 da origem (para manter a navegação simples). Você pode usar a opção `[TODOS]/` para incluir toda a árvore visível.
 - A sincronização ignora arquivos ocultos (`.*`) por padrão.
 - O modo espelho pode apagar dados no destino; revise a prévia com atenção.
+- A prévia do modo espelho pode demorar em árvores grandes (ela executa um `rsync --dry-run`).
 - Para destinos Windows (NTFS/FAT/exFAT), prefira ativar a compatibilidade Windows para evitar erros de metadados/permissões.
+- No modo compatibilidade Windows, symlinks/metadados POSIX podem não ser preservados como no Linux.
 - O script foi projetado para sessões de usuário com `systemd`; em ambientes sem `systemctl --user` ele não funcionará.
 - As notificações dependem de uma sessão gráfica/DBus de usuário disponível no momento da execução.
 - O agendamento usa timer do `systemd` (não `cron`).
